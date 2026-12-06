@@ -1,13 +1,19 @@
 package core
 
 import (
+	"bytes"
 	"context"
+	"image"
+	"image/jpeg"
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"douyin/internal/netproxy"
+	"github.com/gen2brain/h265/heic"
+	"golang.org/x/image/draw"
 )
 
 // imageReferer is the Referer each site's image CDN wants.
@@ -27,7 +33,8 @@ var imageClient = &http.Client{Timeout: 20 * time.Second, Transport: netproxy.Ne
 
 // image is GET /api/v1/image: the mode fetches a cover it guards, else a
 // plain GET with its site's Referer. Bytes pass through as they are (HEIC
-// too: the TV decodes it); the TV's image loader caches them on disk.
+// too: a box that decodes it says so in Accept); the TV's image loader
+// caches them on disk.
 func (c *Core) image(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	raw := q.Get("url")
@@ -47,6 +54,12 @@ func (c *Core) image(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if ok {
+				if wantsJPEGCover(r) {
+					if jpeg := heifToJPEG(ctx, data); jpeg != nil {
+						writeImage(w, "image/jpeg", jpeg)
+						return
+					}
+				}
 				writeImage(w, ct, data)
 				return
 			}
@@ -80,4 +93,54 @@ func writeImage(w http.ResponseWriter, ct string, data []byte) {
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Cache-Control", "private, max-age=86400")
 	_, _ = w.Write(data)
+}
+
+// wantsJPEGCover is true for a client whose decoder has no HEIF/AVIF: the TV
+// app below Android 9 sends `Accept: image/webp,image/jpeg,...` without any
+// image/heic, so Hongguo's .heic covers come back blank there. Android 9 and
+// later accept HEIF and get the original bytes; a request with no Accept
+// states no preference and keeps them too.
+func wantsJPEGCover(r *http.Request) bool {
+	accept := r.Header.Get("Accept")
+	return accept != "" && !strings.Contains(accept, "image/heic") && !strings.Contains(accept, "image/avif")
+}
+
+// heifToJPEG decodes a HEIF/AVIF cover with the pure-Go decoder and encodes it
+// as JPEG, which every Android release can decode. Nil means the cover is not
+// HEIF, or does not decode: the route then serves the original bytes and the
+// loader shows its placeholder, as before, instead of failing.
+func heifToJPEG(ctx context.Context, data []byte) []byte {
+	if len(data) < 12 || !bytes.Equal(data[4:8], []byte("ftyp")) {
+		return nil
+	}
+	switch string(data[8:12]) {
+	case "heic", "heix", "hevc", "hevx", "heim", "heis", "mif1", "msf1", "avif", "avis":
+	default:
+		return nil
+	}
+	var src image.Image
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() { _ = recover() }() // a malformed cover must not take the core down
+		if img, err := heic.Decode(bytes.NewReader(data)); err == nil {
+			src = img
+		}
+	}()
+	select {
+	case <-ctx.Done():
+		return nil
+	case <-done:
+	}
+	if src == nil {
+		return nil
+	}
+	b := src.Bounds()
+	dst := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+	draw.Copy(dst, image.Point{}, src, b, draw.Src, nil)
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, dst, &jpeg.Options{Quality: 82}); err != nil {
+		return nil
+	}
+	return buf.Bytes()
 }
